@@ -1,6 +1,6 @@
 {
 	"name": "buapedb",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Short-lived Buape database credentials through Buape Auth",
 	"type": "module",
 	"private": true,
@@ -18,11 +18,17 @@
 		"release": "bun run release:darwin-arm64 && bun run release:darwin-x64 && bun run release:linux-x64"
 	},
 	"dependencies": {
+		"jose": "^6.3.1",
+		"postgres": "^4.4.0",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.4",
+		"@cloudflare/vite-plugin": "^2.2.3",
+		"@cloudflare/workers-types": "^5.20261225.1",
 		"@types/bun": "^1.4.4",
-		"typescript": "^7.0.2"
+		"cf": "^1.4.0",
+		"typescript": "^7.0.2",
+		"vite": "^8.4.6"
 	}
 }

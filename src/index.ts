@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import {
 	chmodSync,
 	closeSync,
@@ -36,7 +36,10 @@ const authResponse = z.object({
 })
 let db: Database | undefined
 let address = ""
-let token = process.env.BAO_TOKEN || ""
+const worker =
+	Boolean(process.env.BUAPEDB_URL) ||
+	!(process.env.BAO_ADDR || process.env.BAO_TOKEN)
+let token = worker ? "" : process.env.BAO_TOKEN || ""
 
 class ApiError extends Error {
 	constructor(
@@ -123,7 +126,10 @@ async function api(
 	credential: string | null = token || null,
 ) {
 	const headers = new Headers({ Accept: "application/json" })
-	if (credential) headers.set("X-Vault-Token", credential)
+	if (credential) {
+		if (worker) headers.set("Authorization", `Bearer ${credential}`)
+		else headers.set("X-Vault-Token", credential)
+	}
 	if (body !== undefined) headers.set("Content-Type", "application/json")
 	const response = await fetch(`${address}/v1/${path}`, {
 		method,
@@ -168,20 +174,24 @@ async function authenticate() {
 		try {
 			const lookup = z
 				.object({ data: z.object({ ttl: z.number() }) })
-				.parse(await api("auth/token/lookup-self"))
+				.parse(await api(worker ? "auth/session" : "auth/token/lookup-self"))
 			if (lookup.data.ttl === 0 || lookup.data.ttl > 15) return
 		} catch (error) {
-			if (!(error instanceof ApiError && [400, 403].includes(error.status)))
+			if (
+				!(error instanceof ApiError && [400, 401, 403].includes(error.status))
+			)
 				throw error
 		}
-		if (process.env.BAO_TOKEN)
+		if (!worker && process.env.BAO_TOKEN)
 			throw new Error("BAO_TOKEN is invalid or expiring; unset it to sign in")
 	}
 	token = ""
 	state().query("DELETE FROM sessions WHERE address = ?").run(address)
 	console.error("Signing in…")
 	const clientNonce = randomBytes(32).toString("base64url")
-	let expectedState = ""
+	const verifier = randomBytes(32).toString("base64url")
+	const host = worker ? "127.0.0.1:8250" : "localhost:8250"
+	let expectedState = worker ? randomBytes(32).toString("base64url") : ""
 	let completing = false
 	const completed = Promise.withResolvers<z.infer<typeof authResponse>>()
 	const server = Bun.serve({
@@ -192,7 +202,7 @@ async function authenticate() {
 			if (
 				request.method !== "GET" ||
 				url.pathname !== "/oidc/callback" ||
-				request.headers.get("host") !== "localhost:8250"
+				request.headers.get("host") !== host
 			) {
 				return new Response("Not found", { status: 404 })
 			}
@@ -216,13 +226,21 @@ async function authenticate() {
 					!url.searchParams.get("code")
 				)
 					throw new Error("Sign-in could not be completed")
-				const query = new URLSearchParams({
-					state: incomingState,
-					code: url.searchParams.get("code") || "",
-					client_nonce: clientNonce,
-				})
+				const code = url.searchParams.get("code") || ""
 				const result = authResponse.parse(
-					await api(`auth/oidc/oidc/callback?${query}`, "GET", undefined, null),
+					worker
+						? await api(
+								"auth/exchange",
+								"POST",
+								{ code, verifier, nonce: clientNonce },
+								null,
+							)
+						: await api(
+								`auth/oidc/oidc/callback?${new URLSearchParams({ state: incomingState, code, client_nonce: clientNonce })}`,
+								"GET",
+								undefined,
+								null,
+							),
 				)
 				completed.resolve(result)
 				return new Response("Signed in. You can close this tab.", {
@@ -246,19 +264,34 @@ async function authenticate() {
 		300_000,
 	)
 	try {
-		const result = z.object({ data: z.object({ auth_url: z.url() }) }).parse(
-			await api(
-				"auth/oidc/oidc/auth_url",
-				"POST",
-				{
-					role: "default",
-					redirect_uri: "http://localhost:8250/oidc/callback",
-					client_nonce: clientNonce,
-				},
-				null,
-			),
-		)
-		const url = new URL(result.data.auth_url)
+		const authUrl = worker
+			? z.object({ url: z.url() }).parse(
+					await api(
+						"auth/start",
+						"POST",
+						{
+							challenge: createHash("sha256")
+								.update(verifier)
+								.digest("base64url"),
+							state: expectedState,
+							nonce: clientNonce,
+						},
+						null,
+					),
+				).url
+			: z.object({ data: z.object({ auth_url: z.url() }) }).parse(
+					await api(
+						"auth/oidc/oidc/auth_url",
+						"POST",
+						{
+							role: "default",
+							redirect_uri: `http://${host}/oidc/callback`,
+							client_nonce: clientNonce,
+						},
+						null,
+					),
+				).data.auth_url
+		const url = new URL(authUrl)
 		if (
 			url.protocol !== "https:" &&
 			!(
@@ -267,8 +300,10 @@ async function authenticate() {
 			)
 		)
 			throw new Error("Could not start sign-in securely")
-		expectedState = url.searchParams.get("state") || ""
-		if (!expectedState) throw new Error("Could not start sign-in")
+		const returnedState = url.searchParams.get("state") || ""
+		if (!returnedState || (worker && returnedState !== expectedState))
+			throw new Error("Could not start sign-in")
+		expectedState = returnedState
 		if (process.env.BROWSER === "none") console.error(url.href)
 		else {
 			const browser =
@@ -301,6 +336,21 @@ async function authenticate() {
 }
 
 async function discover() {
+	if (worker) {
+		const entries = z
+			.array(
+				z.object({
+					database: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/),
+					role: z.string(),
+					url: z.url(),
+					path: z.string().regex(/^databases\/[a-z0-9-]+\/creds\/(ro|rw)$/),
+				}),
+			)
+			.parse(await api("databases"))
+		if (!entries.length)
+			throw new Error("You do not have access to any databases")
+		return entries
+	}
 	const mounts = z
 		.object({
 			data: z.record(
@@ -381,7 +431,11 @@ async function main() {
 		(values.write && (values.renew || values.end || positionals[0] === "list"))
 	)
 		throw new Error("Invalid arguments; see buapedb --help")
-	const url = new URL(process.env.BAO_ADDR || "https://bao.b1.buape.com")
+	const url = new URL(
+		worker
+			? process.env.BUAPEDB_URL || "https://buapedb.buape.workers.dev"
+			: process.env.BAO_ADDR || "https://bao.b1.buape.com",
+	)
 	if (
 		url.username ||
 		url.password ||
@@ -394,7 +448,7 @@ async function main() {
 			))
 	)
 		throw new Error(
-			"BAO_ADDR must be an HTTPS URL (HTTP is allowed only on loopback)",
+			`${worker ? "BUAPEDB_URL" : "BAO_ADDR"} must be an HTTPS URL (HTTP is allowed only on loopback)`,
 		)
 	address = url.href.replace(/\/+$/, "")
 	const requested = positionals[0]
@@ -516,7 +570,7 @@ async function main() {
 				password: z.string().min(1),
 			}),
 		})
-		.parse(await api(target.path))
+		.parse(await api(target.path, worker ? "POST" : "GET"))
 	const expires = Date.now() + credentials.lease_duration * 1000
 	connection.username = credentials.data.username
 	connection.password = credentials.data.password

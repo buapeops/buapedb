@@ -12,5 +12,10 @@
 		"skipLibCheck": true,
 		"types": ["bun"]
 	},
-	"include": ["src/**/*.ts"]
+	"include": [
+		"src/**/*.ts",
+		"worker/**/*.ts",
+		"cloudflare.config.ts",
+		"vite.config.ts"
+	]
 }
